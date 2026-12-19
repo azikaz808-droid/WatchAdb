@@ -3,22 +3,8 @@ package ru.billy.watchadb
 import android.content.Context
 import android.os.Build
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
-import sun.security.x509.AlgorithmId
-import sun.security.x509.CertificateAlgorithmId
-import sun.security.x509.CertificateExtensions
-import sun.security.x509.CertificateIssuerName
-import sun.security.x509.CertificateSerialNumber
-import sun.security.x509.CertificateSubjectName
-import sun.security.x509.CertificateValidity
-import sun.security.x509.CertificateVersion
-import sun.security.x509.CertificateX509Key
-import sun.security.x509.KeyIdentifier
-import sun.security.x509.PrivateKeyUsageExtension
-import sun.security.x509.SubjectKeyIdentifierExtension
-import sun.security.x509.X500Name
-import sun.security.x509.X509CertImpl
-import sun.security.x509.X509CertInfo
 import java.io.File
+import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
@@ -27,9 +13,12 @@ import java.security.cert.Certificate
 import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
-import java.util.Random
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 
-/** ADB-клиент с постоянным ключом: спаривание нужно один раз, дальше только connect. */
 class AdbMgr private constructor(ctx: Context) : AbsAdbConnectionManager() {
 
     private lateinit var priv: PrivateKey
@@ -51,29 +40,21 @@ class AdbMgr private constructor(ctx: Context) : AbsAdbConnectionManager() {
         }
         if (!loaded) {
             val kpg = KeyPairGenerator.getInstance("RSA")
-            kpg.initialize(2048, SecureRandom.getInstance("SHA1PRNG"))
+            kpg.initialize(2048, SecureRandom())
             val kp = kpg.generateKeyPair()
             val pub = kp.public
             priv = kp.private
 
-            val algo = "SHA512withRSA"
             val notBefore = Date()
             val notAfter = Date(System.currentTimeMillis() + 3650L * 86400000L)
-            val ext = CertificateExtensions()
-            ext.set("SubjectKeyIdentifier", SubjectKeyIdentifierExtension(KeyIdentifier(pub).identifier))
-            val name = X500Name("CN=WatchAdb")
-            ext.set("PrivateKeyUsage", PrivateKeyUsageExtension(notBefore, notAfter))
-            val info = X509CertInfo()
-            info.set("version", CertificateVersion(2))
-            info.set("serialNumber", CertificateSerialNumber(Random().nextInt() and Int.MAX_VALUE))
-            info.set("algorithmID", CertificateAlgorithmId(AlgorithmId.get(algo)))
-            info.set("subject", CertificateSubjectName(name))
-            info.set("key", CertificateX509Key(pub))
-            info.set("validity", CertificateValidity(notBefore, notAfter))
-            info.set("issuer", CertificateIssuerName(name))
-            info.set("extensions", ext)
-            val c = X509CertImpl(info)
-            c.sign(priv, algo)
+            val subject = X500Name("CN=WatchAdb")
+            val builder = JcaX509v3CertificateBuilder(
+                subject, BigInteger.valueOf(System.currentTimeMillis()), notBefore, notAfter, subject, pub
+            )
+            val signer = JcaContentSignerBuilder("SHA512withRSA").build(priv)
+            val c = JcaX509CertificateConverter()
+                .setProvider(BouncyCastleProvider())
+                .getCertificate(builder.build(signer))
             cert = c
 
             keyFile.writeBytes(priv.encoded)
