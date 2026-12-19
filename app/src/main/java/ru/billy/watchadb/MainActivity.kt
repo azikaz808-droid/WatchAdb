@@ -179,9 +179,9 @@ class MainActivity : Activity() {
             val st = mgr.openStream("exec:cmd package install -r -S $size")
             try {
                 val out = st.openOutputStream()
-                contentResolver.openInputStream(uri)!!.use { it.copyTo(out) }
-                out.flush()
-                say(st.openInputStream().readBytes().toString(Charsets.UTF_8).trim())
+                try { contentResolver.openInputStream(uri)!!.use { it.copyTo(out) } } catch (e: java.io.IOException) { say("обрыв при передаче: ${e.message}") }
+                try { out.flush() } catch (e: Exception) { }
+                say(try { st.openInputStream().readBytes().toString(Charsets.UTF_8).trim() } catch (e: Exception) { "ответа от часов нет: ${e.message}" })
             } finally {
                 st.close()
             }
