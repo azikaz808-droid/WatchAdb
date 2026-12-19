@@ -1,7 +1,9 @@
 package ru.billy.watchadb
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,10 +23,19 @@ class MainActivity : Activity() {
     private lateinit var etPair: EditText
     private lateinit var etCode: EditText
     private lateinit var etCmd: EditText
+    private lateinit var tvStatus: TextView
     private lateinit var log: TextView
     private lateinit var scroll: ScrollView
     private val ui = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
+    @Volatile private var lastHost = ""
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            tvStatus.text = "Связь: " + KeepAliveService.status
+            ui.postDelayed(this, 1000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,8 +45,10 @@ class MainActivity : Activity() {
             setPadding(pad, pad, pad, pad)
             fitsSystemWindows = true
         }
+        tvStatus = TextView(this).apply { textSize = 15f; setPadding(0, 0, 0, pad / 2) }
+        root.addView(tvStatus)
         etConn = field(root, "Подключение: ip:порт", prefs.getString("conn", "") ?: "")
-        etPair = field(root, "Спаривание: ip:порт", prefs.getString("pair", "") ?: "")
+        etPair = field(root, "Спаривание: ip:порт (порт без ip тоже можно)", prefs.getString("pair", "") ?: "")
         etCode = field(root, "Код спаривания (6 цифр)", "", number = true)
         button(root, "Подключить (уже спарены)") { doConnect() }
         button(root, "Спарить и подключить") { doBoth() }
@@ -43,15 +56,37 @@ class MainActivity : Activity() {
         button(root, "Установить APK на часы…") { pickApk() }
         etCmd = field(root, "Команда shell, напр. getprop ro.build.version.sdk", prefs.getString("cmd", "") ?: "")
         button(root, "Выполнить на часах") { doShell() }
+        button(root, "Остановить фоновую службу") {
+            stopService(Intent(this, KeepAliveService::class.java))
+        }
         log = TextView(this).apply { setTextIsSelectable(true); textSize = 13f; setPadding(0, pad, 0, 0) }
         root.addView(log)
         scroll = ScrollView(this).apply { addView(root) }
         setContentView(scroll)
+
+        updateHost()
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        startForegroundService(Intent(this, KeepAliveService::class.java))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ui.post(ticker)
+    }
+
+    override fun onPause() {
+        ui.removeCallbacks(ticker)
+        super.onPause()
     }
 
     private fun field(parent: LinearLayout, hint: String, value: String, number: Boolean = false): EditText {
+        val lbl = TextView(this)
+        lbl.text = hint
+        lbl.textSize = 12f
+        parent.addView(lbl)
         val e = EditText(this)
-        e.hint = hint
         e.setText(value)
         e.setSingleLine(true)
         if (number) e.inputType = InputType.TYPE_CLASS_NUMBER
@@ -84,19 +119,36 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateHost() {
+        lastHost = listOf(etConn, etPair).map { it.text.toString().trim() }
+            .firstOrNull { it.contains(':') }?.substringBeforeLast(':') ?: ""
+    }
+
     private fun hostPort(s: String): Pair<String, Int> {
-        val t = s.trim()
-        val i = t.lastIndexOf(':')
-        require(i > 0) { "нужен формат ip:порт, а не «$t»" }
-        return t.substring(0, i).trim() to t.substring(i + 1).trim().toInt()
+        val d = s.trim()
+        if (d.isNotEmpty() && d.all { it.isDigit() }) {
+            require(lastHost.isNotEmpty()) { "в другом поле нет ip" }
+            return lastHost to d.toInt()
+        }
+        val i = d.lastIndexOf(':')
+        require(i > 0) { "нужен формат ip:порт, а не «$d»" }
+        return d.substring(0, i).trim() to d.substring(i + 1).trim().toInt()
     }
 
     private fun save() {
+        updateHost()
         prefs.edit()
             .putString("conn", etConn.text.toString())
             .putString("pair", etPair.text.toString())
             .putString("cmd", etCmd.text.toString())
             .apply()
+    }
+
+    private fun ensureConnected(mgr: AdbMgr) {
+        if (mgr.isConnected) return
+        val (h, p) = hostPort(prefs.getString("conn", "") ?: "")
+        say("связи нет, подключаюсь к $h:$p…")
+        check(mgr.connect(h, p)) { "не удалось подключиться" }
     }
 
     private fun doPair() {
@@ -134,6 +186,7 @@ class MainActivity : Activity() {
                 return@bg
             }
             say("✔ спарено")
+            Thread.sleep(1500)
             val ok = mgr.connect(ch, cp)
             say(if (ok) "✔ подключено" else "✖ connect вернул false")
         }
@@ -141,7 +194,7 @@ class MainActivity : Activity() {
 
     private fun readAll(dest: String): String {
         val mgr = AdbMgr.get(this)
-        check(mgr.isConnected) { "нет подключения к часам" }
+        ensureConnected(mgr)
         val st = mgr.openStream(dest)
         try {
             return st.openInputStream().readBytes().toString(Charsets.UTF_8)
@@ -171,19 +224,35 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data ?: return
         if (requestCode != 42 || resultCode != RESULT_OK) return
+        save()
         bg("установка APK") {
             val mgr = AdbMgr.get(this)
-            check(mgr.isConnected) { "нет подключения к часам" }
-            val size = contentResolver.openFileDescriptor(uri, "r")!!.use { it.statSize }
-            say("размер: $size байт, отправляю…")
-            val st = mgr.openStream("exec:cmd package install -r -S $size")
+            KeepAliveService.busy = true
             try {
-                val out = st.openOutputStream()
-                try { try { contentResolver.openInputStream(uri)!!.use { it.copyTo(out) } } catch (e: java.io.IOException) { say("обрыв при передаче: ${e.message}") } } catch (e: java.io.IOException) { say("обрыв при передаче: ${e.message}") }
-                try { try { out.flush() } catch (e: Exception) { } } catch (e: Exception) { }
-                say(try { st.openInputStream().readBytes().toString(Charsets.UTF_8).trim() } catch (e: Exception) { "ответа от часов нет: ${e.message}" })
+                ensureConnected(mgr)
+                val size = contentResolver.openFileDescriptor(uri, "r")!!.use { it.statSize }
+                say("размер: $size байт, отправляю…")
+                val st = mgr.openStream("exec:cmd package install -r -S $size")
+                try {
+                    val out = st.openOutputStream()
+                    try {
+                        contentResolver.openInputStream(uri)!!.use { it.copyTo(out) }
+                    } catch (e: java.io.IOException) {
+                        say("обрыв при передаче: ${e.message}")
+                    }
+                    try { out.flush() } catch (_: Exception) { }
+                    say(
+                        try {
+                            st.openInputStream().readBytes().toString(Charsets.UTF_8).trim()
+                        } catch (e: Exception) {
+                            "ответа от часов нет: ${e.message}"
+                        }
+                    )
+                } finally {
+                    st.close()
+                }
             } finally {
-                st.close()
+                KeepAliveService.busy = false
             }
         }
     }
